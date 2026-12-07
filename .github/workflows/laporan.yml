@@ -1,0 +1,129 @@
+name: Laporan sore top gainer IDX
+
+on:
+  schedule:
+    # Senin–Jumat 17:20 WIB = 10:20 UTC (jadwal GitHub bisa telat beberapa menit)
+    - cron: "20 10 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      send_telegram:
+        description: "Kirim hasil ke Telegram?"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: laporan-top-gainer
+  cancel-in-progress: false
+
+jobs:
+  laporan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TZ: Asia/Jakarta
+      IDX_CMD: "npx -y ihsg-cli"
+      IDX_DELAY: "1.0"
+      SEND_TG: ${{ github.event_name == 'schedule' || inputs.send_telegram }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Pasang ihsg-cli (idx)
+        run: |
+          npm install -g ihsg-cli
+          npx -y ihsg-cli version
+
+      - name: Kumpulkan data pasar
+        id: collect
+        continue-on-error: true
+        run: python scripts/collect.py
+
+      - name: Siapkan prompt
+        id: prompt
+        if: steps.collect.outcome == 'success' && steps.collect.outputs.trading == 'true'
+        run: |
+          {
+            echo "text<<PROMPT_EOF"
+            echo "Tanggal laporan: $(date +%Y-%m-%d) (WIB). File kerangka ada di prompts/kerangka-teddy.md; data di folder data/."
+            echo
+            cat prompts/prompt-laporan.md
+            echo "PROMPT_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Tulis laporan dengan Claude
+        id: claude
+        if: steps.prompt.outcome == 'success'
+        continue-on-error: true
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ github.token }}
+          prompt: ${{ steps.prompt.outputs.text }}
+          claude_args: |
+            --max-turns 60
+            --permission-mode acceptEdits
+            --allowedTools Read,Write,Edit,Glob,Grep
+            --disallowedTools Bash,WebFetch,WebSearch
+
+      - name: Cek laporan
+        id: check
+        if: steps.prompt.outcome == 'success'
+        run: |
+          if [ -s laporan.md ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "Laporan: $(wc -c < laporan.md) karakter"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "laporan.md tidak ada atau kosong"
+          fi
+
+      - name: Kirim laporan ke Telegram
+        if: steps.check.outputs.ok == 'true' && env.SEND_TG == 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python scripts/send_telegram.py --file laporan.md
+
+      - name: Kabari bila gagal
+        if: >-
+          always() && env.SEND_TG == 'true' && (
+            steps.collect.outcome != 'success' ||
+            (steps.collect.outputs.trading == 'true' && steps.check.outputs.ok != 'true')
+          )
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FATAL: ${{ steps.collect.outputs.fatal }}
+          COLLECT: ${{ steps.collect.outcome }}
+          CLAUDE: ${{ steps.claude.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$COLLECT" != "success" ]; then
+            reason="pengumpulan data gagal${FATAL:+ ($FATAL)}"
+          elif [ "$CLAUDE" != "success" ]; then
+            reason="Claude gagal menulis laporan (cek ANTHROPIC_API_KEY/kuota)"
+          else
+            reason="laporan.md kosong"
+          fi
+          python scripts/send_telegram.py --text "Laporan top gainer gagal: ${reason}. Log: ${RUN_URL}"
+
+      - name: Simpan data & laporan sebagai artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: laporan-${{ github.run_id }}
+          path: |
+            data/
+            laporan.md
+          if-no-files-found: ignore
+          retention-days: 30

@@ -20,13 +20,18 @@ concurrency:
 
 jobs:
   laporan:
-    runs-on: ubuntu-latest
+    # Default runner GitHub (AS). Isi repo variable RUNNER_LABEL (mis. "self-hosted") untuk
+    # memakai runner sendiri di Indonesia bila IPOT/idx.co.id memblokir runner GitHub.
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
       TZ: Asia/Jakarta
       IDX_CMD: "npx -y ihsg-cli"
       IDX_DELAY: "1.0"
       SEND_TG: ${{ github.event_name == 'schedule' || inputs.send_telegram }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 

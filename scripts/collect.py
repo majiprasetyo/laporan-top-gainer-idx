@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -27,6 +28,10 @@ from pathlib import Path
 WIB = timezone(timedelta(hours=7))
 DATA = Path(os.environ.get("DATA_DIR", "data"))
 IDX_CMD = shlex.split(os.environ.get("IDX_CMD", "npx -y ihsg-cli"))
+if IDX_CMD and shutil.which(IDX_CMD[0]):  # Windows: npx -> npx.cmd
+    IDX_CMD[0] = shutil.which(IDX_CMD[0])
+# Setelah N kegagalan beruntun dari satu sumber (mis. IPOT diblokir), sisa panggilan ke sumber itu dilewati.
+SKIP_AFTER = int(os.environ.get("IDX_SKIP_AFTER", "6"))
 DELAY = float(os.environ.get("IDX_DELAY", "1.0"))  # jeda antar request (detik)
 TIMEOUT = int(os.environ.get("IDX_TIMEOUT", "150"))
 TODAY = os.environ.get("REPORT_DATE") or datetime.now(WIB).strftime("%Y-%m-%d")
@@ -38,6 +43,11 @@ MIN_VALUE = 1_000_000_000  # Rp1 miliar
 
 ERRORS: list[dict] = []
 SOURCES: dict[str, list[bool]] = {}  # sumber -> daftar sukses/gagal per panggilan
+
+
+def source_down(source: str) -> bool:
+    hist = SOURCES.get(source, [])
+    return SKIP_AFTER > 0 and len(hist) >= SKIP_AFTER and not any(hist[-SKIP_AFTER:])
 
 
 def log(msg: str) -> None:
@@ -73,6 +83,14 @@ def idx(args: list[str], out: str | None, source: str):
     """Jalankan `idx -o json <args>`. Kembalikan envelope JSON atau None bila gagal."""
     cmd = IDX_CMD + ["-o", "json"] + args
     shown = "idx -o json " + " ".join(args)
+    if source_down(source):
+        msg = f"dilewati: {SKIP_AFTER} panggilan terakhir ke {source} semuanya gagal"
+        ERRORS.append({"file": out, "command": shown, "source": source, "exit_code": None,
+                       "kind": "skipped", "message": msg, "seconds": 0})
+        if out:
+            write(out, {"error": {"message": msg, "command": shown}, "data": None})
+        log(f"LEWATI {shown}")
+        return None
     time.sleep(DELAY)
     t0 = time.time()
     env = dict(os.environ, NO_COLOR="1")
